@@ -1,0 +1,134 @@
+#!/bin/bash
+# stream-screen: keep a laptop's built-in panel dark while the desktop lives on a headless
+# output (named STREAM by default) that Sunshine streams to another machine.
+#
+#   stream-screen off      panel off, desktop on the headless output
+#   stream-screen on       panel back on (the safe way back)
+#   stream-screen toggle   on if off, off if on (bind it to SUPER+CTRL+Delete)
+#   stream-screen stream   make sure the headless output exists and is awake (Sunshine prep runs this)
+#   stream-screen login    `off` now and again 10 s later, past Omarchy's monitor watcher start-up passes
+#   stream-screen status   one line: panel state, headless output state, backlight
+#   stream-screen check    exit 0 only when the panel is off and the headless output is up and awake
+#   stream-screen idle-off|idle-on   hypridle's screen-off/on: the panel only, and only while it is
+#                          enabled (a DPMS call naming a disabled monitor falls back to ALL outputs,
+#                          the headless one included, which would black out a live stream)
+#
+# Settings (environment): STREAM_SCREEN_OUTPUT  name of the headless output (default STREAM)
+#
+# The panel is disabled through Omarchy's own toggle (omarchy-hyprland-monitor-internal), so
+# Omarchy's clamshell and recovery logic respect it. Omarchy clears that toggle before every login
+# (omarchy-recover-internal-monitor.service), so Hyprland always starts with the panel on and
+# `login` turns it off a few seconds later: the panel lights only for that moment.
+set -u
+HEADLESS=${STREAM_SCREEN_OUTPUT:-STREAM}
+
+hypr_ok() { timeout 3 hyprctl version >/dev/null 2>&1; }
+if ! hypr_ok; then
+  # Sunshine and other services may carry a stale signature; take the live instance.
+  for d in $(ls -td "${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"/hypr/*/ 2>/dev/null); do
+    [[ -S $d/.socket.sock ]] || continue
+    export HYPRLAND_INSTANCE_SIGNATURE=$(basename "$d")
+    hypr_ok && break
+  done
+fi
+hypr_ok || { echo "stream-screen: no running Hyprland" >&2; exit 1; }
+
+mon() { hyprctl monitors all -j | jq -r --arg n "$1" ".[] | select(.name == \$n) | .$2"; }
+internal() { omarchy-hyprland-monitor-laptop; }
+
+ensure_stream() {
+  if [[ -z $(mon "$HEADLESS" name) ]]; then
+    hyprctl output create headless "$HEADLESS" >/dev/null
+    for _ in 1 2 3 4 5 6 7 8 9 10; do [[ -n $(mon "$HEADLESS" name) ]] && break; sleep 0.5; done
+  fi
+  [[ $(mon "$HEADLESS" disabled) == false ]] || { echo "stream-screen: $HEADLESS missing or disabled" >&2; return 1; }
+  hyprctl dispatch "hl.dsp.dpms({ action = \"on\", monitor = \"$HEADLESS\" })" >/dev/null 2>&1 || true
+}
+
+TOGGLE_FLAG=$HOME/.local/state/omarchy/toggles/hypr/internal-monitor-disable.lua
+CLAMSHELL_LOCK=${XDG_RUNTIME_DIR:-/tmp}/omarchy-monitor-clamshell.lock
+MANUAL_ON=${XDG_RUNTIME_DIR:-/tmp}/stream-screen.manual-on
+
+panel_off() {   # $1 (login only): epoch start; a `stream-screen on` since then cancels the disable
+  local p ws since=${1:-}
+  p=$(internal)
+  ensure_stream || return 1
+  [[ $(mon "$p" disabled) == true ]] && return 0
+  ws=$(mon "$p" activeWorkspace.name)   # what the panel showed; the stream should show it too
+  (
+    # Hold Omarchy's clamshell lock: its monitor watcher syncs under it and, mid-sync, can re-enable a
+    # panel it just saw lit (hyprctl eval), leaving the disable flag set but the panel on.
+    flock -w 15 9 || exit 1
+    [[ -n $since && -e $MANUAL_ON && $(stat -c %Y "$MANUAL_ON") -ge $since ]] && exit 3
+    if [[ -f $TOGGLE_FLAG ]]; then
+      hyprctl reload >/dev/null 2>&1   # flag set but panel lit: re-apply the config that disables it
+    else
+      omarchy-hyprland-monitor-internal off >/dev/null 2>&1
+    fi
+    for _ in $(seq 12); do [[ $(mon "$p" disabled) == true ]] && break; sleep 0.5; done
+    exit 0
+  ) 9>"$CLAMSHELL_LOCK"
+  case $? in
+    0) ;;
+    3) return 0 ;;   # someone ran `stream-screen on` since login started: leave the panel on
+    *) echo "stream-screen: Omarchy's monitor watcher held its lock too long" >&2; return 1 ;;
+  esac
+  if [[ $(mon "$p" disabled) == true ]]; then
+    [[ $ws =~ ^[0-9]+$ ]] && hyprctl dispatch "hl.dsp.focus({ workspace = \"$ws\" })" >/dev/null 2>&1
+    return 0
+  fi
+  echo "stream-screen: panel did not turn off" >&2; return 1
+}
+
+status() {
+  local p; p=$(internal)
+  printf 'panel %s disabled=%s dpms=%s | %s disabled=%s dpms=%s | backlight %s bl_power=%s\n' \
+    "$p" "$(mon "$p" disabled)" "$(mon "$p" dpmsStatus)" \
+    "$HEADLESS" "$(mon "$HEADLESS" disabled)" "$(mon "$HEADLESS" dpmsStatus)" \
+    "$(cat /sys/class/backlight/*/actual_brightness 2>/dev/null | head -1)" \
+    "$(cat /sys/class/backlight/*/bl_power 2>/dev/null | head -1)"
+}
+
+case "${1:-status}" in
+  off) panel_off && status ;;
+  on)
+    # Same lock as panel_off, so a login pass in flight sees the marker before it disables anything.
+    # The way back never refuses: if the lock stays busy it still turns the panel on, and says so.
+    rc=0
+    (
+      r=0
+      flock -w 15 9 || { echo "stream-screen: monitor lock busy, turning the panel on anyway" >&2; r=1; }
+      touch "$MANUAL_ON"
+      omarchy-hyprland-monitor-internal on >/dev/null 2>&1 || r=1
+      exit $r
+    ) 9>"$CLAMSHELL_LOCK" || rc=1
+    status
+    exit $rc ;;
+  toggle)
+    if [[ $(mon "$(internal)" disabled) == true ]]; then exec "$0" on; fi
+    panel_off; status ;;
+  stream) ensure_stream ;;
+  login)
+    # Second pass catches a watcher sync that re-lit the panel; a flag gone by then means someone turned
+    # the panel on on purpose (stream-screen on / the toggle key), so leave it on.
+    # `stream-screen on` during the wait leaves a marker, so a retry after a failed first pass respects it too.
+    start=$(date +%s)
+    if panel_off "$start"; then ok=1; else ok=0; fi
+    sleep 10
+    if (( ! ok )) || [[ -f $TOGGLE_FLAG ]]; then panel_off "$start"; fi ;;
+  idle-off|idle-on)
+    p=$(internal)
+    [[ $(mon "$p" disabled) == false ]] &&
+      hyprctl dispatch "hl.dsp.dpms({ action = \"${1#idle-}\", monitor = \"$p\" })" >/dev/null 2>&1
+    # If the panel was disabled between that check and the dispatch, Hyprland blanked every output:
+    # wake the headless output again (only when it exists, since naming a missing monitor has the same fallback).
+    [[ $1 == idle-off && $(mon "$HEADLESS" disabled) == false && $(mon "$HEADLESS" dpmsStatus) == false ]] &&
+      hyprctl dispatch "hl.dsp.dpms({ action = \"on\", monitor = \"$HEADLESS\" })" >/dev/null 2>&1
+    exit 0 ;;
+  status) status ;;
+  check)
+    status
+    [[ $(mon "$(internal)" disabled) == true && $(mon "$HEADLESS" disabled) == false &&
+       $(mon "$HEADLESS" dpmsStatus) == true ]] ;;
+  *) sed -n '2,16p' "$0" >&2; exit 2 ;;
+esac

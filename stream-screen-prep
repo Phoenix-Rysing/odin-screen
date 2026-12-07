@@ -1,0 +1,5 @@
+#!/bin/bash
+# Sunshine global prep (do): make sure the headless output exists and is awake so screencopy has
+# frames. Never lights the built-in panel. Never fails, so a prep hiccup cannot block a stream.
+"$(dirname "$(readlink -f "$0")")/stream-screen" stream >/dev/null 2>&1 || true
+sleep 1
